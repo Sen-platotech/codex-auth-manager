@@ -1,0 +1,485 @@
+#!/usr/bin/env bash
+#
+# codex-auth — Codex Auth Manager
+# ================================
+# 管理多个 ChatGPT 账号的 auth.json 文件，一键切换 Codex 使用的账号。
+#
+# 文档: https://github.com/shenzhishi/codex-auth-manager
+# 依赖: 需要先安装 codex-auth-helper Chrome 扩展来导出 auth.json
+#       参考: https://github.com/zhishile/codex-auth-helper
+#
+set -euo pipefail
+
+VERSION="1.0.0"
+PROFILES_DIR="${CODEX_AUTH_PROFILES_DIR:-$HOME/.codex-auth-profiles}"
+CODEX_AUTH_FILE="${HOME}/.codex/auth.json"
+
+# ── 颜色输出 ──────────────────────────────────────────────────────────
+RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'
+CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
+
+info()  { echo -e "${GREEN}✓${NC} $1"; }
+warn()  { echo -e "${YELLOW}⚠${NC} $1"; }
+error() { echo -e "${RED}✗${NC} $1"; }
+title() { echo -e "\n${CYAN}━━━ $1 ━━━${NC}"; }
+
+# ── 辅助函数 ──────────────────────────────────────────────────────────
+
+usage() {
+  cat <<EOF
+${BOLD}codex-auth v${VERSION}${NC} — Codex 多账号管理器
+
+${BOLD}用法:${NC}
+  codex-auth import <文件路径> [profile名]  导入 auth.json 为新 profile
+  codex-auth list                           列出所有已保存的 profile
+  codex-auth switch <profile名>             切换到指定 profile
+  codex-auth current                        查看当前激活的 profile
+  codex-auth show <profile名>               查看 profile 详情
+  codex-auth delete <profile名>             删除一个 profile
+  codex-auth rename <旧名> <新名>           重命名 profile
+  codex-auth auto [profile名]               从 ~/Downloads 自动检测并导入
+  codex-auth help                           显示此帮助
+
+${BOLD}示例:${NC}
+  codex-auth import ~/Downloads/auth.json work
+  codex-auth import ~/Downloads/auth.json personal
+  codex-auth switch work
+  codex-auth list
+  codex-auth auto
+
+${BOLD}参考文献:${NC}
+  codex-auth-helper — https://github.com/zhishile/codex-auth-helper
+  Codex CLI         — https://github.com/openai/codex
+EOF
+  exit 0
+}
+
+# 确保 profiles 目录存在
+ensure_profiles_dir() {
+  mkdir -p "${PROFILES_DIR}"
+}
+
+# 从 auth.json 中提取元数据（使用 python3 解码 JWT）
+parse_metadata() {
+  local file="$1"
+
+  python3 -c "
+import json, base64, sys
+
+try:
+    with open('$file') as f:
+        data = json.load(f)
+except Exception:
+    print('unknown|?|?')
+    sys.exit(0)
+
+email = 'unknown@unknown.com'
+plan = '?'
+expires = data.get('last_refresh', '?')
+
+# 从 id_token 中解码 JWT payload 获取 email 和 plan
+id_token = data.get('tokens', {}).get('id_token', '')
+if id_token:
+    parts = id_token.split('.')
+    if len(parts) >= 2:
+        payload_b64 = parts[1]
+        padding = 4 - len(payload_b64) % 4
+        if padding != 4:
+            payload_b64 += '=' * padding
+        try:
+            payload = json.loads(base64.urlsafe_b64decode(payload_b64))
+            auth_data = payload.get('https://api.openai.com/auth', {})
+            email = payload.get('email', email)
+            plan = auth_data.get('chatgpt_plan_type', plan)
+        except Exception:
+            pass
+
+print(f'{email}|{plan}|{expires}')
+" 2>/dev/null || echo "unknown@unknown.com|?|?"
+}
+
+# 列出 profile 目录
+list_profiles() {
+  ensure_profiles_dir
+  if ! ls -1 "${PROFILES_DIR}" &>/dev/null; then
+    # 空目录情况
+    return
+  fi
+  for dir in "${PROFILES_DIR}"/*/; do
+    if [[ -d "$dir" ]]; then
+      basename "$dir"
+    fi
+  done
+}
+
+# ── 命令实现 ──────────────────────────────────────────────────────────
+
+cmd_import() {
+  local file="$1"
+  local profile_name="${2:-}"
+
+  if [[ ! -f "$file" ]]; then
+    error "文件不存在: $file"
+    exit 1
+  fi
+
+  ensure_profiles_dir
+
+  # 如果未指定 profile 名，自动从文件名或内容推断
+  if [[ -z "$profile_name" ]]; then
+    # 解析 email 作候选名
+    IFS='|' read -r email plan expires <<< "$(parse_metadata "$file")"
+    if [[ "$email" != "unknown" && "$email" != "unknown@unknown.com" ]]; then
+      # 取 @ 前部分
+      profile_name="${email%%@*}"
+      # 如果太长则截断
+      if [[ ${#profile_name} -gt 16 ]]; then
+        profile_name="${profile_name:0:16}"
+      fi
+    else
+      profile_name="default"
+    fi
+  fi
+
+  local profile_path="${PROFILES_DIR}/${profile_name}"
+  mkdir -p "$profile_path"
+
+  # 复制 auth.json
+  cp "$file" "${profile_path}/auth.json"
+
+  # 解析并保存元数据
+  IFS='|' read -r email plan expires <<< "$(parse_metadata "$file")"
+  cat > "${profile_path}/meta.json" <<METAEOF
+{
+  "profile": "${profile_name}",
+  "email": "${email}",
+  "plan": "${plan}",
+  "imported_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "expires_at": "${expires}",
+  "source": "${file}"
+}
+METAEOF
+
+  info "已导入 profile: ${BOLD}${profile_name}${NC} (${email})"
+
+  # 导入后自动切换
+  cmd_switch "$profile_name"
+}
+
+cmd_list() {
+  ensure_profiles_dir
+  local profiles
+  profiles=$(list_profiles)
+  if [[ -z "$profiles" ]]; then
+    warn "暂无已保存的 profile。使用 ${CYAN}codex-auth import${NC} 导入。"
+    return
+  fi
+
+  title "已保存的账号"
+  printf "%-20s %-32s %-8s %s\n" "PROFILE" "EMAIL" "PLAN" "STATUS"
+  echo "──────────────────────────────────────────────────────────────"
+
+  # 获取当前激活的 profile
+  local current=""
+  if [[ -f "${CODEX_AUTH_FILE}" ]]; then
+    current=$(profile_name_from_auth "${CODEX_AUTH_FILE}")
+  fi
+
+  while IFS= read -r name; do
+    [[ -z "$name" ]] && continue
+    local meta_file="${PROFILES_DIR}/${name}/meta.json"
+    local email="?"
+    local plan="?"
+    if [[ -f "$meta_file" ]]; then
+      if command -v jq &>/dev/null; then
+        email=$(jq -r '.email // "?"' "$meta_file")
+        plan=$(jq -r '.plan // "?"' "$meta_file")
+      else
+        email=$(grep -o '"email":"[^"]*"' "$meta_file" | cut -d'"' -f4 || echo "?")
+        plan=$(grep -o '"plan":"[^"]*"' "$meta_file" | cut -d'"' -f4 || echo "?")
+      fi
+    fi
+    local marker=""
+    if [[ "$name" == "$current" ]]; then
+      marker="${GREEN}← 当前${NC}"
+    fi
+    printf "%-20s %-32s %-8s %b\n" "$name" "$email" "$plan" "$marker"
+  done <<< "$profiles"
+}
+
+# 从 ~/.codex/auth.json 推断当前 profile 名
+profile_name_from_auth() {
+  local target="$1"
+  if [[ ! -f "$target" ]]; then
+    echo ""
+    return
+  fi
+  # 对比 content hash，反向查找
+  local hash
+  if command -v shasum &>/dev/null; then
+    hash=$(shasum -a 256 "$target" | cut -d' ' -f1)
+  elif command -v sha256sum &>/dev/null; then
+    hash=$(sha256sum "$target" | cut -d' ' -f1)
+  else
+    hash=$(md5 -q "$target" 2>/dev/null || echo "")
+  fi
+
+  for dir in "${PROFILES_DIR}"/*/; do
+    local profile_file="${dir}auth.json"
+    if [[ -f "$profile_file" ]]; then
+      local phash
+      if command -v shasum &>/dev/null; then
+        phash=$(shasum -a 256 "$profile_file" | cut -d' ' -f1)
+      elif command -v sha256sum &>/dev/null; then
+        phash=$(sha256sum "$profile_file" | cut -d' ' -f1)
+      else
+        phash=$(md5 -q "$profile_file" 2>/dev/null || echo "")
+      fi
+      if [[ "$phash" == "$hash" ]]; then
+        basename "$dir"
+        return
+      fi
+    fi
+  done
+  echo ""
+}
+
+cmd_switch() {
+  local profile_name="$1"
+  local profile_path="${PROFILES_DIR}/${profile_name}"
+
+  if [[ ! -d "$profile_path" ]]; then
+    error "profile 不存在: ${profile_name}"
+    echo "使用 ${CYAN}codex-auth list${NC} 查看可用 profiles。"
+    exit 1
+  fi
+
+  if [[ ! -f "${profile_path}/auth.json" ]]; then
+    error "profile ${profile_name} 中没有 auth.json，请重新导入。"
+    exit 1
+  fi
+
+  # 确保 ~/.codex 目录存在
+  mkdir -p "$(dirname "${CODEX_AUTH_FILE}")"
+  cp "${profile_path}/auth.json" "${CODEX_AUTH_FILE}"
+
+  # 读取元数据显示
+  local email="?"
+  if [[ -f "${profile_path}/meta.json" ]]; then
+    if command -v jq &>/dev/null; then
+      email=$(jq -r '.email // "?"' "${profile_path}/meta.json")
+    else
+      email=$(grep -o '"email":"[^"]*"' "${profile_path}/meta.json" | cut -d'"' -f4 || echo "?")
+    fi
+  fi
+
+  info "已切换到: ${BOLD}${profile_name}${NC} (${email})"
+}
+
+cmd_current() {
+  if [[ ! -f "${CODEX_AUTH_FILE}" ]]; then
+    warn "当前没有激活的 auth.json"
+    echo "请先导入: ${CYAN}codex-auth import <文件路径>${NC}"
+    return
+  fi
+
+  local profile_name
+  profile_name=$(profile_name_from_auth "${CODEX_AUTH_FILE}")
+
+  title "当前激活的账号"
+  if [[ -n "$profile_name" ]]; then
+    echo -e "  Profile: ${GREEN}${profile_name}${NC}"
+  else
+    echo "  Profile: (未标记，可能是手动放置的 auth.json)"
+  fi
+
+  if command -v jq &>/dev/null; then
+    echo "  文件: ${CODEX_AUTH_FILE}"
+    local email plan
+    email=$(jq -r '.tokens.account_id // "?"' "${CODEX_AUTH_FILE}" 2>/dev/null)
+    echo "  Account: ${email}"
+  fi
+
+  local file_size
+  file_size=$(wc -c < "${CODEX_AUTH_FILE}" | tr -d ' ')
+  echo "  大小: ${file_size} bytes"
+}
+
+cmd_show() {
+  local profile_name="$1"
+  local profile_path="${PROFILES_DIR}/${profile_name}"
+
+  if [[ ! -d "$profile_path" ]]; then
+    error "profile 不存在: ${profile_name}"
+    exit 1
+  fi
+
+  title "Profile: ${profile_name}"
+  if [[ -f "${profile_path}/meta.json" ]]; then
+    if command -v jq &>/dev/null; then
+      jq '.' "${profile_path}/meta.json"
+    else
+      cat "${profile_path}/meta.json"
+    fi
+  fi
+
+  # 检查是否为当前
+  if [[ -f "${CODEX_AUTH_FILE}" ]]; then
+    local cp
+    cp=$(profile_name_from_auth "${CODEX_AUTH_FILE}")
+    if [[ "$cp" == "$profile_name" ]]; then
+      echo -e "\n${GREEN}← 当前激活中${NC}"
+    fi
+  fi
+}
+
+cmd_delete() {
+  local profile_name="$1"
+  local profile_path="${PROFILES_DIR}/${profile_name}"
+
+  if [[ ! -d "$profile_path" ]]; then
+    error "profile 不存在: ${profile_name}"
+    exit 1
+  fi
+
+  # 检查是否当前激活的 profile
+  local cp
+  cp=$(profile_name_from_auth "${CODEX_AUTH_FILE}" 2>/dev/null || echo "")
+  if [[ "$cp" == "$profile_name" ]]; then
+    warn "正在删除当前激活的 profile: ${profile_name}"
+    echo -e "  请在删除后使用 ${CYAN}codex-auth switch${NC} 切换到其他账号。"
+  fi
+
+  rm -rf "$profile_path"
+  info "已删除 profile: ${profile_name}"
+}
+
+cmd_rename() {
+  local old_name="$1"
+  local new_name="$2"
+  local old_path="${PROFILES_DIR}/${old_name}"
+  local new_path="${PROFILES_DIR}/${new_name}"
+
+  if [[ ! -d "$old_path" ]]; then
+    error "profile 不存在: ${old_name}"
+    exit 1
+  fi
+
+  if [[ -d "$new_path" ]]; then
+    error "profile 已存在: ${new_name}"
+    exit 1
+  fi
+
+  mv "$old_path" "$new_path"
+
+  # 更新 meta.json 中的 profile 名
+  if [[ -f "${new_path}/meta.json" ]]; then
+    if command -v sed &>/dev/null; then
+      if sed --version 2>/dev/null | grep -q GNU; then
+        sed -i "s/\"${old_name}\"/\"${new_name}\"/" "${new_path}/meta.json"
+      else
+        # macOS sed
+        sed -i '' "s/\"${old_name}\"/\"${new_name}\"/" "${new_path}/meta.json"
+      fi
+    fi
+  fi
+
+  info "已重命名: ${BOLD}${old_name}${NC} → ${BOLD}${new_name}${NC}"
+}
+
+cmd_auto() {
+  local profile_name="${1:-}"
+  local downloads_dir="${HOME}/Downloads"
+
+  if [[ ! -d "$downloads_dir" ]]; then
+    error "Download 目录不存在: ${downloads_dir}"
+    exit 1
+  fi
+
+  # 查找所有 auth*.json 文件，按修改时间排序取最新
+  local latest_file
+  latest_file=$(find "$downloads_dir" -maxdepth 1 -name "auth*.json" -type f -print0 2>/dev/null \
+    | xargs -0 ls -t 2>/dev/null \
+    | head -1)
+
+  if [[ -z "$latest_file" ]]; then
+    error "在 ~/Downloads/ 中没有找到 auth*.json 文件"
+    echo "请先用 Chome 扩展导出 auth.json。"
+    echo "扩展: https://github.com/zhishile/codex-auth-helper"
+    exit 1
+  fi
+
+  info "检测到: $(basename "$latest_file") ($(date -r "$latest_file" '+%Y-%m-%d %H:%M:%S'))"
+
+  # 如果未指定 profile 名，尝试自动检测
+  if [[ -z "$profile_name" ]]; then
+    IFS='|' read -r email plan _ <<< "$(parse_metadata "$latest_file")"
+    if [[ "$email" != "unknown@unknown.com" && "$email" != "unknown" ]]; then
+      profile_name="${email%%@*}"
+      if [[ ${#profile_name} -gt 16 ]]; then
+        profile_name="${profile_name:0:16}"
+      fi
+    else
+      profile_name="auto-$(date +%m%d-%H%M)"
+    fi
+  fi
+
+  cmd_import "$latest_file" "$profile_name"
+
+  # 自动切换
+  echo ""
+  cmd_switch "$profile_name"
+}
+
+# ── 主入口 ────────────────────────────────────────────────────────────
+
+main() {
+  if [[ $# -eq 0 ]]; then
+    usage
+  fi
+
+  local cmd="$1"
+  shift
+
+  case "$cmd" in
+    import)
+      [[ $# -lt 1 ]] && { error "用法: codex-auth import <文件路径> [profile名]"; exit 1; }
+      cmd_import "$@"
+      ;;
+    list)
+      cmd_list
+      ;;
+    switch)
+      [[ $# -lt 1 ]] && { error "用法: codex-auth switch <profile名>"; exit 1; }
+      cmd_switch "$1"
+      ;;
+    current)
+      cmd_current
+      ;;
+    show)
+      [[ $# -lt 1 ]] && { error "用法: codex-auth show <profile名>"; exit 1; }
+      cmd_show "$1"
+      ;;
+    delete)
+      [[ $# -lt 1 ]] && { error "用法: codex-auth delete <profile名>"; exit 1; }
+      cmd_delete "$1"
+      ;;
+    rename)
+      [[ $# -lt 2 ]] && { error "用法: codex-auth rename <旧名> <新名>"; exit 1; }
+      cmd_rename "$1" "$2"
+      ;;
+    auto)
+      cmd_auto "$@"
+      ;;
+    help|--help|-h)
+      usage
+      ;;
+    *)
+      error "未知命令: ${cmd}"
+      echo "使用 ${CYAN}codex-auth help${NC} 查看帮助。"
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
